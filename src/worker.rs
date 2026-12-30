@@ -13,8 +13,12 @@ use gethostname::gethostname;
 use matrix_sdk::AuthSession;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::{RequestConfig, SyncSettings};
-use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
-use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
+use matrix_sdk::deserialized_responses::{
+    MemberEvent,
+    RawSyncOrStrippedState,
+    TimelineEvent,
+    TimelineEventKind,
+};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_cache::DecryptionRetryRequest;
 use matrix_sdk::event_handler::Ctx;
@@ -54,7 +58,11 @@ use matrix_sdk::ruma::events::presence::PresenceEvent;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::receipt::{ReceiptEventContent, ReceiptType};
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
+use matrix_sdk::ruma::events::room::member::{
+    MembershipState,
+    OriginalSyncRoomMemberEvent,
+    RoomMemberEventContent,
+};
 use matrix_sdk::ruma::events::room::name::RoomNameEventContent;
 use matrix_sdk::ruma::events::room::pinned_events::SyncRoomPinnedEventsEvent;
 use matrix_sdk::ruma::events::room::redaction::OriginalSyncRoomRedactionEvent;
@@ -84,6 +92,7 @@ use matrix_sdk::{
     reqwest,
 };
 use matrix_sdk_base::RoomStateFilter;
+use matrix_sdk_base::store::StateStore as _;
 use modalkit::editing::completion::CompletionMap;
 use ratatui_image::picker::Picker;
 use tokio::sync::Semaphore;
@@ -684,6 +693,38 @@ fn member_active(state: &MembershipState) -> bool {
     matches!(state, MembershipState::Invite | MembershipState::Join)
 }
 
+/// Load a user's membership event for a room from the local store.
+async fn member_event(room: &MatrixRoom, user_id: &UserId) -> Option<MemberEvent> {
+    room.get_state_event_static_for_key::<RoomMemberEventContent, UserId>(user_id)
+        .await
+        .ok()??
+        .deserialize()
+        .ok()
+}
+
+/// Get a member's name in a room, or `None` if we don't know about the member.
+///
+/// This gives the same name as [RoomMember::name], but [MatrixRoom::get_member_no_sync] also
+/// loads the member's presence, the power levels and the ignored users, which adds up when
+/// naming every room.
+async fn member_name(room: &MatrixRoom, user_id: &UserId) -> Option<String> {
+    let client = room.client();
+
+    // The profile comes from the last event the member sent themselves. It takes priority because
+    // events sent by others, like a kick, can leave the name out.
+    let profile = client.state_store().get_profile(room.room_id(), user_id).await.ok()?;
+
+    let name = match profile {
+        Some(profile) => profile.content.displayname,
+        None => {
+            let member = member_event(room, user_id).await?;
+            member.displayname_value().map(ToOwned::to_owned)
+        },
+    };
+
+    Some(name.unwrap_or_else(|| user_id.localpart().to_owned()))
+}
+
 /// Format a room name from its heroes, the way the spec describes: "Alice, Bob,
 /// and 3 others", where the others are members besides you and the heroes.
 fn name_from_heroes(mut heroes: Vec<String>, others: u64) -> String {
@@ -726,10 +767,9 @@ pub async fn fix_calculated_name(room: &MatrixRoom, display: RoomDisplayName) ->
         let name = match hero.display_name {
             Some(name) => name,
             None => {
-                match room.get_member_no_sync(&hero.user_id).await {
-                    Ok(Some(member)) => member.name().to_owned(),
-                    _ => hero.user_id.to_string(),
-                }
+                member_name(room, &hero.user_id)
+                    .await
+                    .unwrap_or_else(|| hero.user_id.to_string())
             },
         };
 
@@ -742,7 +782,7 @@ pub async fn fix_calculated_name(room: &MatrixRoom, display: RoomDisplayName) ->
 
     let mut active_service_members = 0;
     for user_id in &service_members {
-        if let Ok(Some(member)) = room.get_member_no_sync(user_id).await &&
+        if let Some(member) = member_event(room, user_id).await &&
             member_active(member.membership())
         {
             active_service_members += 1;
