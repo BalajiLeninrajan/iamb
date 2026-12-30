@@ -198,7 +198,7 @@ impl ChatState {
         let settings = &store.application.settings;
         let info = store.application.rooms.get_or_default(self.room_id.clone());
 
-        let msg = self.scrollback.get_mut(info).ok_or(IambError::NoSelectedMessage)?;
+        let msg = self.scrollback.get(info).ok_or(IambError::NoSelectedMessage)?;
 
         match act {
             MessageAction::Cancel(skip_confirm) => {
@@ -597,8 +597,19 @@ impl ChatState {
         &mut self,
         act: &EditorAction,
         ctx: &ProgramContext,
+        info: &RoomInfo,
+        settings: &ApplicationSettings,
     ) -> Option<EditorAction> {
-        auto_toggle_focus(&mut self.focus, act, ctx, &self.scrollback, &mut self.tbox)
+        auto_toggle_focus(
+            &mut self.focus,
+            act,
+            ctx,
+            &self.scrollback,
+            &mut self.tbox,
+            &mut self.reply_to,
+            info,
+            settings,
+        )
     }
 
     pub fn typing_notice(
@@ -711,7 +722,7 @@ fn prune_opened_files(dir: &Path, now: SystemTime) {
 pub async fn msg_download(
     ctx: ProgramContext,
     client: &Client,
-    msg: &mut Message,
+    msg: &Message,
     settings: &ApplicationSettings,
     filename: Option<PathBuf>,
     flags: DownloadFlags,
@@ -800,8 +811,6 @@ pub async fn msg_download(
             let bytes = media.get_media_content(&req, true).await.map_err(IambError::from)?;
 
             fs::write(filename.as_path(), bytes.as_slice())?;
-
-            msg.downloaded = true;
         } else if !flags.contains(DownloadFlags::OPEN) {
             let msg = format!(
                 "The file {} already exists; add ! to end of command to overwrite it.",
@@ -1189,7 +1198,8 @@ impl Editable<ProgramContext, ProgramStore, IambInfo> for ChatState {
     ) -> EditResult<EditInfo, IambInfo> {
         // Check whether we should automatically switch between the message bar
         // or message scrollback, and use an adjusted action if we do so.
-        let adjusted = self.auto_toggle_focus(act, ctx);
+        let info = store.application.rooms.get_or_default(self.room_id.clone());
+        let adjusted = self.auto_toggle_focus(act, ctx, info, &store.application.settings);
         let act = adjusted.as_ref().unwrap_or(act);
 
         // Send typing notice if needed.
@@ -1385,6 +1395,9 @@ impl StatefulWidget for Chat<'_> {
 
         let settings = &self.store.application.settings;
         let theme = &settings.theme;
+        let mut msgbar_style = theme.msgbar.default;
+        let mut msgbar_readonly = false;
+        let room_info = self.store.application.rooms.get(&state.room_id);
 
         // Determine whether we have a description to show for the message bar.
         let desc_spans = match (&state.editing, &state.reply_to, state.thread()) {
@@ -1409,8 +1422,11 @@ impl StatefulWidget for Chat<'_> {
             (editing, Some(_), thread) => {
                 self.store.application.rooms.get(state.id()).and_then(|room| {
                     let msg = state.get_reply_to(room)?;
-                    let user =
-                        self.store.application.settings.get_user_span(msg.sender.as_ref(), room);
+                    let user = self
+                        .store
+                        .application
+                        .settings
+                        .get_user_span(msg.sender.as_ref(), room.display_names.get(&msg.sender));
                     let prefix = match (editing.is_some(), thread.is_some()) {
                         (true, false) => Span::from("Editing reply to "),
                         (true, true) => Span::from("Editing reply in thread to "),
@@ -1423,6 +1439,14 @@ impl StatefulWidget for Chat<'_> {
                 })
             },
         };
+
+        if let Some(room_info) = room_info &&
+            room_info.flags.contains(RoomInfoFlags::READONLY)
+        {
+            state.tbox.set_text("You do not have permission to post to this room");
+            msgbar_readonly = true;
+            msgbar_style = theme.cmdbar.info;
+        }
 
         // Determine the region to show each UI element.
         let lines = state.tbox.has_lines(5).max(1) as u16;
@@ -1469,11 +1493,22 @@ impl StatefulWidget for Chat<'_> {
             (true, None, None) => Line::from("> "),
         };
 
-        let tbox = TextBox::new().style(theme.msgbar.default).prompt(prompt);
+        let tbox = TextBox::new().style(msgbar_style).prompt(if msgbar_readonly {
+            Line::from("")
+        } else {
+            prompt
+        });
+        state.tbox.set_readonly(msgbar_readonly);
         state
             .tbox
             .set_ignorecase(self.store.application.settings.tunables.ignorecase);
         tbox.render(textarea, buf, &mut state.tbox);
+
+        if msgbar_readonly {
+            // Clear the msgbar here. If it is still readonly on the next render, the content will
+            // be overwritten anyway and if not the content would stay.
+            state.tbox.reset();
+        }
 
         // Render the message scrollback.
         let scrollback_style = self.store.application.settings.theme.timeline.default;
@@ -1545,23 +1580,42 @@ fn cmd(open_command: &Vec<String>) -> Option<Command> {
     None
 }
 
-pub fn auto_toggle_focus(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "this is only a seperate function to make testing easier"
+)]
+fn auto_toggle_focus(
     focus: &mut RoomFocus,
     act: &EditorAction,
     ctx: &ProgramContext,
     scrollback: &ScrollbackState,
     tbox: &mut TextBoxState<IambInfo>,
+    reply_to: &mut Option<MessageKey>,
+    info: &RoomInfo,
+    settings: &ApplicationSettings,
 ) -> Option<EditorAction> {
     let is_insert = ctx.get_insert_style().is_some();
 
     match (focus, act) {
         (f @ RoomFocus::Scrollback, _) if is_insert => {
             // Insert mode commands should switch focus.
+            if settings.tunables.reply_on_insert &&
+                reply_to.is_none() &&
+                !tbox.get_text().is_empty()
+            {
+                *reply_to = scrollback.get_key(info);
+            }
             f.toggle();
             None
         },
         (f @ RoomFocus::Scrollback, EditorAction::InsertText(_)) => {
             // Pasting or otherwise inserting text should switch.
+            if settings.tunables.reply_on_insert &&
+                reply_to.is_none() &&
+                !tbox.get_text().is_empty()
+            {
+                *reply_to = scrollback.get_key(info);
+            }
             f.toggle();
             None
         },
@@ -1761,6 +1815,9 @@ mod tests {
         let id = IambBufferId::Room(room_id, RoomView::Main, RoomFocus::MessageBar);
         let ebuf = store.load_buffer(id);
         let mut tbox = TextBoxState::new(ebuf);
+        let mut reply_to = None;
+        let info = RoomInfo::default();
+        let settings = &store.application.settings;
 
         // Start out focused on the scrollback.
         let mut focused = RoomFocus::Scrollback;
@@ -1771,43 +1828,106 @@ mod tests {
             MoveDir1D::Next,
             1.into(),
         ));
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::MessageBar);
         assert!(res.is_none());
 
         // Going down in message bar doesn't toggle:
         let act = move_line!(MoveDir1D::Next, 1);
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::MessageBar);
         assert!(res.is_none());
 
         // But going up will:
         let act = move_line!(MoveDir1D::Previous, 1);
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::Scrollback);
         assert_eq!(res, Some(move_line!(MoveDir1D::Previous, 0)));
 
         // Going up in scrollback doesn't toggle:
         let act = move_line!(MoveDir1D::Previous, 1);
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::Scrollback);
         assert_eq!(res, None);
 
         // And then go back down:
         let act = move_line!(MoveDir1D::Next, 1);
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::MessageBar);
         assert_eq!(res, Some(move_line!(MoveDir1D::Next, 0)));
 
         // Go up 2 will go up 1 in scrollback:
         let act = move_line!(MoveDir1D::Previous, 2);
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::Scrollback);
         assert_eq!(res, Some(move_line!(MoveDir1D::Previous, 1)));
 
         // Go down 3 will go down 2 in messagebar:
         let act = move_line!(MoveDir1D::Next, 3);
-        let res = auto_toggle_focus(&mut focused, &act, &ctx, &scrollback, &mut tbox);
+        let res = auto_toggle_focus(
+            &mut focused,
+            &act,
+            &ctx,
+            &scrollback,
+            &mut tbox,
+            &mut reply_to,
+            &info,
+            settings,
+        );
         assert_eq!(focused, RoomFocus::MessageBar);
         assert_eq!(res, Some(move_line!(MoveDir1D::Next, 2)));
     }

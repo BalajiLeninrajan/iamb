@@ -4,7 +4,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage};
 
 use crate::prelude::*;
 use crate::preview::ImageStatus;
-use crate::util::space;
+use crate::util::{space, take_width_grapheme};
 use crate::windows::room::chat;
 
 fn contains_reaction(
@@ -81,7 +81,6 @@ impl MessageState {
 
         match act {
             MessageAction::Download(filename, flags) => {
-                let msg = info.get_message_mut(&self.id()).unwrap();
                 chat::msg_download(
                     ctx,
                     &store.application.worker.client,
@@ -262,16 +261,15 @@ impl StatefulWidget for MessageWidget<'_> {
 
         // load image previews
         {
-            if let Some(source) = msg.image_preview() {
-                previews.load(source, PreviewKind::Message, worker);
-            }
-            let reply = msg
+            let sources = msg
                 .reply_to()
                 .or_else(|| msg.thread_root())
                 .and_then(|e| info.get_event(&e))
-                .and_then(|msg| msg.image_preview());
-            if let Some(source) = reply {
-                previews.load(source, PreviewKind::Message, worker);
+                .into_iter()
+                .chain(std::iter::once(msg))
+                .flat_map(|msg| msg.image_previews());
+            for (source, kind) in sources {
+                previews.load(source, kind, worker);
             }
             let reactions =
                 msg.event.event_id().and_then(|event_id| info.reactions.get(event_id)).map(
@@ -279,12 +277,12 @@ impl StatefulWidget for MessageWidget<'_> {
                 );
             if let Some(reactions) = reactions {
                 for source in reactions {
-                    previews.load(source, PreviewKind::Reaction, worker);
+                    previews.load(source, PreviewKind::Emoji, worker);
                 }
             }
         }
 
-        let (_, msg_previews) = msg.show_with_preview(
+        let (_, mut msg_previews) = msg.show_with_preview(
             // use self as prev to suppress user and date preview
             Some(msg),
             false,
@@ -293,6 +291,8 @@ impl StatefulWidget for MessageWidget<'_> {
             settings,
             previews,
         );
+        // Add offset for header line
+        msg_previews.iter_mut().for_each(|(_, _, msg_y)| *msg_y += 1);
 
         // message
         let mut items = vec![
@@ -327,7 +327,7 @@ impl StatefulWidget for MessageWidget<'_> {
 
                 let proto = match source
                     .as_ref()
-                    .and_then(|source| previews.get(source, PreviewKind::Reaction))
+                    .and_then(|source| previews.get(source, PreviewKind::Emoji))
                 {
                     Some(ImageStatus::Loaded(backend)) => Some(Some(backend)),
                     // Use empty space as placeholder
@@ -510,28 +510,34 @@ impl ListItem<IambInfo> for MessageInfoItem {
                 let settings = &store.application.settings;
                 let width = viewctx.get_width();
 
-                let Span { content: mut user, style: user_style } =
-                    settings.get_user_span_maybe(user_id, info);
+                let Span { content: mut user, style: user_style } = settings
+                    .get_user_span(user_id, info.and_then(|info| info.display_names.get(user_id)));
 
                 let mut date = timestamp.as_datetime().format("%T %A, %B %d %Y").to_string();
 
                 // truncate if needed
-                if user.len() > width {
+                let mut user_width = UnicodeWidthStr::width(user.as_ref());
+                if user_width > width {
                     date.clear();
-                    let user = user.to_mut();
-                    std::mem::drop(user.drain(width.saturating_sub(2)..));
+                    let keep = width.saturating_sub(2);
+                    let ((head, head_width), _) =
+                        take_width_grapheme(Cow::Borrowed(user.as_ref()), keep);
+                    let mut head = head.into_owned();
+                    user_width = head_width;
                     if width >= 2 {
-                        user.push_str("..");
+                        head.push_str("..");
+                        user_width += 2;
                     }
-                } else if user.len() + date.len() >= width {
-                    let date_width = width.saturating_sub(user.len() + 2);
+                    user = Cow::Owned(head);
+                } else if user_width + date.len() >= width {
+                    let date_width = width.saturating_sub(user_width + 2);
                     std::mem::drop(date.drain(..date.len().saturating_sub(date_width)));
                     if date_width >= 2 {
                         date.insert_str(0, "..");
                     }
                 }
 
-                let padding = width - user.len() - date.len();
+                let padding = width - user_width - date.len();
                 let date_style = theme.timeline.date;
 
                 let line = Span::styled(user, theme.selected(user_style, selected)) +
@@ -560,7 +566,10 @@ impl ListItem<IambInfo> for MessageInfoItem {
             // XXX: show reaction time
             MessageInfoItem::User(_, room_id, user_id) => {
                 let info = store.application.rooms.get(room_id);
-                let user = store.application.settings.get_user_span_maybe(user_id, info);
+                let user = store
+                    .application
+                    .settings
+                    .get_user_span(user_id, info.and_then(|info| info.display_names.get(user_id)));
                 let user_span =
                     Span::styled(user.content.into_owned(), theme.selected(user.style, selected));
 
@@ -681,6 +690,7 @@ impl Promptable<ProgramContext, ProgramStore, IambInfo> for MessageInfoItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::UserDisplayStyle;
     use crate::tests::*;
 
     #[tokio::test]
@@ -718,5 +728,37 @@ mod tests {
         viewctx.dimensions.0 = user_id.as_str().len() + 2 + 4;
         let text = item.show(false, &viewctx, &store);
         assert_eq!(text.width(), viewctx.get_width());
+    }
+
+    #[tokio::test]
+    async fn test_message_header_truncate_multibyte_name() {
+        let mut store = mock_store().await;
+        let room_id = TEST_ROOM1_ID.clone();
+        let user_id = TEST_USER1.clone();
+        let msg_key = MSG1_KEY.clone();
+
+        store.application.settings.tunables.username_display = UserDisplayStyle::DisplayName;
+
+        let item = MessageInfoItem::Header(room_id.clone(), user_id.clone(), msg_key.ts);
+
+        let mut viewctx = ViewportContext::new();
+        viewctx.dimensions.1 = 10;
+
+        // Names whose byte offsets don't line up with their display columns.
+        let names = [
+            "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+            "\u{4e16}\u{754c}\u{4e16}\u{754c}\u{4e16}\u{754c}",
+        ];
+
+        for name in names {
+            let room = store.application.rooms.get_mut(&room_id).unwrap();
+            room.display_names.set(user_id.clone(), Some(name.into()), true);
+
+            for width in 0..20 {
+                viewctx.dimensions.0 = width;
+                let text = item.show(false, &viewctx, &store);
+                assert_eq!(text.width(), viewctx.get_width());
+            }
+        }
     }
 }

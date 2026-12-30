@@ -205,6 +205,10 @@ pub fn mock_tunables() -> TunableValues {
             via: NotifyVia::default(),
             show_message: true,
             sound_hint: None,
+            reactions: false,
+            reactions_other_users: false,
+            reactions_calmed_rooms: false,
+            reaction_context: 50,
         },
         image_preview: assign!(ImagePreview::default().values(), {enabled: false}),
         user_gutter_width: 30,
@@ -217,6 +221,7 @@ pub fn mock_tunables() -> TunableValues {
         date_format: "%A, %B %d %Y".to_string(),
         time_format: "  [%T]".to_string(),
         time_gutter_width: 12,
+        reply_on_insert: false,
     }
 }
 
