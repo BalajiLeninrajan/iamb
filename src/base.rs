@@ -800,6 +800,9 @@ pub enum IambAction {
 
     /// Open a fuzzy picker.
     Pick(PickerKind),
+
+    /// Reload the information shown about every room.
+    RefreshRooms,
 }
 
 impl IambAction {
@@ -857,6 +860,7 @@ impl ApplicationAction for IambAction {
             IambAction::ChangeTheme(..) => SequenceStatus::Break,
             IambAction::ClearUnreads => SequenceStatus::Break,
             IambAction::Pick(..) => SequenceStatus::Break,
+            IambAction::RefreshRooms => SequenceStatus::Break,
             IambAction::Homeserver(..) => SequenceStatus::Break,
             IambAction::Keys(..) => SequenceStatus::Break,
             IambAction::Message(..) => SequenceStatus::Break,
@@ -878,6 +882,7 @@ impl ApplicationAction for IambAction {
             IambAction::ChangeTheme(..) => SequenceStatus::Atom,
             IambAction::ClearUnreads => SequenceStatus::Atom,
             IambAction::Pick(..) => SequenceStatus::Atom,
+            IambAction::RefreshRooms => SequenceStatus::Atom,
             IambAction::Homeserver(..) => SequenceStatus::Atom,
             IambAction::Keys(..) => SequenceStatus::Atom,
             IambAction::Message(..) => SequenceStatus::Atom,
@@ -899,6 +904,7 @@ impl ApplicationAction for IambAction {
             IambAction::ChangeTheme(..) => SequenceStatus::Ignore,
             IambAction::ClearUnreads => SequenceStatus::Ignore,
             IambAction::Pick(..) => SequenceStatus::Ignore,
+            IambAction::RefreshRooms => SequenceStatus::Ignore,
             IambAction::Homeserver(..) => SequenceStatus::Ignore,
             IambAction::Keys(..) => SequenceStatus::Ignore,
             IambAction::Message(..) => SequenceStatus::Ignore,
@@ -920,6 +926,7 @@ impl ApplicationAction for IambAction {
             IambAction::ChangeTheme(..) => false,
             IambAction::ClearUnreads => false,
             IambAction::Pick(..) => false,
+            IambAction::RefreshRooms => false,
             IambAction::Homeserver(..) => false,
             IambAction::Message(..) => false,
             IambAction::Space(..) => false,
@@ -2546,6 +2553,68 @@ pub struct Need {
     pub messages: Option<Vec<MessageNeed>>,
 }
 
+/// Which rooms to reload information for.
+#[derive(Debug, PartialEq)]
+pub enum RoomRefresh {
+    All,
+    Rooms(HashSet<OwnedRoomId>),
+}
+
+impl RoomRefresh {
+    pub fn contains(&self, room_id: &RoomId) -> bool {
+        match self {
+            RoomRefresh::All => true,
+            RoomRefresh::Rooms(rooms) => rooms.contains(room_id),
+        }
+    }
+
+    /// Add the rooms from `other` to this.
+    pub fn merge(&mut self, other: RoomRefresh) {
+        match (&mut *self, other) {
+            (RoomRefresh::All, _) => {},
+            (_, RoomRefresh::All) => *self = RoomRefresh::All,
+            (RoomRefresh::Rooms(rooms), RoomRefresh::Rooms(other)) => rooms.extend(other),
+        }
+    }
+}
+
+impl Default for RoomRefresh {
+    fn default() -> Self {
+        RoomRefresh::Rooms(HashSet::new())
+    }
+}
+
+/// Rooms whose name, tags and other information might be out of date.
+#[derive(Default, Debug)]
+pub struct RoomRefreshes {
+    pending: RoomRefresh,
+    notify: Arc<Notify>,
+}
+
+impl RoomRefreshes {
+    /// Mark a single room as out of date.
+    pub fn refresh_room(&mut self, room_id: OwnedRoomId) {
+        self.pending.merge(RoomRefresh::Rooms(HashSet::from([room_id])));
+        self.notify.notify_one();
+    }
+
+    /// Mark every room as out of date.
+    pub fn refresh_all(&mut self) {
+        self.pending = RoomRefresh::All;
+        self.notify.notify_one();
+    }
+
+    /// Return what is out of date, and start over with nothing marked.
+    pub fn take(&mut self) -> RoomRefresh {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Get the [Notify] that wakes up when something gets marked.
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+}
+
 /// Things that need loading for different rooms.
 #[derive(Default, Debug)]
 pub struct RoomNeeds {
@@ -2658,6 +2727,9 @@ pub struct ChatStore {
     /// Set of rooms that need more messages loaded in their scrollback.
     pub need_load: RoomNeeds,
 
+    /// Rooms that need their name, tags and other information reloaded.
+    pub need_refresh: RoomRefreshes,
+
     /// [CompletionMap] of Emoji shortcodes.
     pub emojis: CompletionMap<String, &'static Emoji>,
 
@@ -2711,6 +2783,7 @@ impl ChatStore {
             presences: Default::default(),
             verifications: Default::default(),
             need_load: Default::default(),
+            need_refresh: Default::default(),
             sync_info: Default::default(),
             draw_curr: None,
             ring_bell: false,
@@ -3504,6 +3577,36 @@ pub mod tests {
                 Span::from(" is typing...")
             ])
         );
+    }
+
+    #[test]
+    fn test_need_refresh() {
+        let room1 = TEST_ROOM1_ID.clone();
+        let room2 = matrix_sdk::ruma::room_id!("!other:example.com").to_owned();
+
+        let mut need_refresh = RoomRefreshes::default();
+        assert_eq!(need_refresh.take(), RoomRefresh::default());
+
+        // Only the marked room is out of date.
+        need_refresh.refresh_room(room1.clone());
+        let refresh = need_refresh.take();
+        assert!(refresh.contains(&room1));
+        assert!(!refresh.contains(&room2));
+
+        // Taking the rooms starts over.
+        assert_eq!(need_refresh.take(), RoomRefresh::default());
+
+        // Marking a single room doesn't narrow down a full refresh.
+        need_refresh.refresh_all();
+        need_refresh.refresh_room(room1.clone());
+        assert_eq!(need_refresh.take(), RoomRefresh::All);
+
+        // Merging keeps the rooms from both sides, unless either one is a full refresh.
+        let mut refresh = RoomRefresh::Rooms(HashSet::from([room1.clone()]));
+        refresh.merge(RoomRefresh::Rooms(HashSet::from([room2.clone()])));
+        assert!(refresh.contains(&room1) && refresh.contains(&room2));
+        refresh.merge(RoomRefresh::All);
+        assert_eq!(refresh, RoomRefresh::All);
     }
 
     #[test]
