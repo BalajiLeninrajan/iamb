@@ -987,9 +987,8 @@ impl<'a> MessageFormatter<'a> {
                 for (i, user_id) in users.iter().take(MAX_REACTION_USERS).enumerate() {
                     emojis.push_str(if i == 0 { " " } else { ", " }, style);
 
-                    let mut name = self
-                        .settings
-                        .get_user_span(user_id, self.info.display_names.get(user_id));
+                    let mut name =
+                        self.settings.get_user_span(user_id, self.info.display_names.get(user_id));
                     name.style = style.patch(name.style);
                     emojis.push_span_nobreak(name);
                 }
