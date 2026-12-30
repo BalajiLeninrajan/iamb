@@ -535,6 +535,16 @@ fn iamb_unreads(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     }
 }
 
+fn iamb_refresh(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
+    if !desc.arg.text.is_empty() {
+        return Result::Err(CommandError::InvalidArgument);
+    }
+
+    let step = CommandStep::Continue(IambAction::RefreshRooms.into(), ctx.context.clone());
+
+    return Ok(step);
+}
+
 fn iamb_mentions(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     if !desc.arg.text.is_empty() {
         return Result::Err(CommandError::InvalidArgument);
@@ -1271,6 +1281,11 @@ pub fn add_iamb_commands(cmds: &mut ProgramCommands) {
         f: iamb_redact,
     });
     cmds.add_command(ProgramCommand {
+        name: "refresh".into(),
+        aliases: vec![],
+        f: iamb_refresh,
+    });
+    cmds.add_command(ProgramCommand {
         name: "reply".into(),
         aliases: vec![],
         f: iamb_reply,
@@ -1988,6 +2003,18 @@ mod tests {
         assert_eq!(res, Err(CommandError::InvalidArgument));
 
         let res = cmds.input_cmd("pick chats dms", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+    }
+
+    #[test]
+    fn test_cmd_refresh() {
+        let mut cmds = setup_test_commands();
+        let ctx = EditContext::default();
+
+        let res = cmds.input_cmd("refresh", ctx.clone()).unwrap();
+        assert_eq!(res, vec![(IambAction::RefreshRooms.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("refresh now", ctx.clone());
         assert_eq!(res, Err(CommandError::InvalidArgument));
     }
 

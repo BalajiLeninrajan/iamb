@@ -22,7 +22,12 @@ use matrix_sdk::deserialized_responses::{
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::event_cache::DecryptionRetryRequest;
 use matrix_sdk::event_handler::Ctx;
-use matrix_sdk::notification_settings::RoomNotificationMode;
+use matrix_sdk::notification_settings::{
+    IsEncrypted,
+    IsOneToOne,
+    NotificationSettings,
+    RoomNotificationMode,
+};
 use matrix_sdk::room::RoomMember;
 use matrix_sdk::ruma::OwnedRoomAliasId;
 use matrix_sdk::ruma::api::client::filter::{
@@ -95,12 +100,13 @@ use matrix_sdk_base::RoomStateFilter;
 use modalkit::editing::completion::CompletionMap;
 use ratatui_image::picker::Picker;
 use tokio::sync::Semaphore;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{Instrument as _, error, warn};
 
-use crate::base::{CreateRoomFlags, CreateRoomType, EchoLocation, MessageNeed};
+use crate::base::{CreateRoomFlags, CreateRoomType, EchoLocation, MessageNeed, RoomRefresh};
 use crate::bridge::{is_service_member_event, room_network};
 use crate::config::ProxyUrl;
 use crate::notifications::register_notifications;
@@ -306,7 +312,10 @@ async fn run_plan(client: &Client, store: &AsyncProgramStore, plan: Plan) {
         Plan::Members(room_id) => {
             let res = members_load(client, &room_id).await;
             let mut locked = store.lock().await;
-            members_insert(room_id, res, locked.deref_mut());
+            members_insert(room_id.clone(), res, locked.deref_mut());
+
+            // This can load members that sync left out, and the room might be named after them.
+            locked.application.need_refresh.refresh_room(room_id);
         },
         Plan::Pinned(room_id, event_ids) => {
             let msgs = pinned_load(client, &room_id, event_ids).await;
@@ -925,10 +934,101 @@ async fn load_older_forever(client: &Client, store: &AsyncProgramStore) {
     }
 }
 
-async fn refresh_rooms(client: &Client, store: &AsyncProgramStore, first_sync: bool) {
-    let mut networks = vec![];
-    let mut pinned = vec![];
-    let mut names_and_tags = vec![];
+/// What we show about a room outside of its timeline, gathered before locking the store.
+struct RoomSummary {
+    room_id: OwnedRoomId,
+    name: String,
+    tags: Option<Tags>,
+    aliases: Vec<OwnedRoomAliasId>,
+    flags: RoomInfoFlags,
+    network: Option<String>,
+    pinned_events: Vec<OwnedEventId>,
+}
+
+/// Get the flags for a room's notification mode.
+///
+/// This does the same as [MatrixRoom::notification_mode], which parses all of the user's push
+/// rules on every call, but with push rules that are already loaded.
+async fn room_flags(room: &MatrixRoom, notifications: &NotificationSettings) -> RoomInfoFlags {
+    if room.state() != MatrixRoomState::Joined {
+        return RoomInfoFlags::NONE;
+    }
+
+    let mode = match notifications.get_user_defined_room_notification_mode(room.room_id()).await {
+        Some(mode) => mode,
+        None => {
+            let Ok(encryption) = room.latest_encryption_state().await else {
+                return RoomInfoFlags::NONE;
+            };
+            let encrypted = IsEncrypted::from(encryption.is_encrypted());
+            let one_to_one = IsOneToOne::from(room.active_members_count() == 2);
+
+            notifications
+                .get_default_room_notification_mode(encrypted, one_to_one)
+                .await
+        },
+    };
+
+    match mode {
+        RoomNotificationMode::MentionsAndKeywordsOnly => RoomInfoFlags::CALMED,
+        RoomNotificationMode::Mute => RoomInfoFlags::MUTED,
+        RoomNotificationMode::AllMessages => RoomInfoFlags::NONE,
+    }
+}
+
+async fn load_room_summary(
+    room: &MatrixRoom,
+    notifications: &NotificationSettings,
+    first_sync: bool,
+) -> RoomSummary {
+    let display = if let Some(name) = room.cached_display_name() {
+        name
+    } else if !first_sync && let Ok(name) = room.display_name().await {
+        // If we are not trying to fill out the SyncInfo during startup,
+        // then we can take our time here and force room information
+        // to be loaded.
+        name
+    } else {
+        RoomDisplayName::Empty
+    };
+    let display = fix_calculated_name(room, display).await;
+
+    let mut aliases = room.alt_aliases();
+    aliases.extend(room.canonical_alias());
+
+    let mut flags = room_flags(room, notifications).await;
+
+    if let Ok(power_levels) = room.power_levels().await &&
+        !power_levels
+            .user_can_send_message(room.own_user_id(), MessageLikeEventType::RoomMessage)
+    {
+        flags |= RoomInfoFlags::READONLY;
+    }
+
+    RoomSummary {
+        room_id: room.room_id().to_owned(),
+        name: display.to_string(),
+        tags: room.tags().await.unwrap_or_default(),
+        aliases,
+        flags,
+        network: room_network(room).await,
+        pinned_events: room.pinned_event_ids().unwrap_or_default(),
+    }
+}
+
+/// Update the room lists, and what we know about the rooms in `refresh`.
+///
+/// Sorting rooms into the lists only looks at what the client holds in memory, except for
+/// invites, so it's done for every room. That also picks up changes to which rooms are DMs,
+/// which don't name the rooms they affect.
+async fn refresh_rooms(
+    client: &Client,
+    store: &AsyncProgramStore,
+    notifications: &NotificationSettings,
+    refresh: RoomRefresh,
+    first_sync: bool,
+) {
+    let mut summaries = vec![];
 
     let mut spaces = vec![];
     let mut rooms = vec![];
@@ -939,43 +1039,9 @@ async fn refresh_rooms(client: &Client, store: &AsyncProgramStore, first_sync: b
     );
 
     for room in iter {
-        let display = if let Some(name) = room.cached_display_name() {
-            name
-        } else if !first_sync && let Ok(name) = room.display_name().await {
-            // If we are not trying to fill out the SyncInfo during startup,
-            // then we can take our time here and force room information
-            // to be loaded.
-            name
-        } else {
-            RoomDisplayName::Empty
-        };
-        let display = fix_calculated_name(&room, display).await;
-
-        let name = display.to_string();
-        let tags = room.tags().await.unwrap_or_default();
-        let mut aliases = room.alt_aliases();
-        aliases.extend(room.canonical_alias());
-
-        let mut flags = RoomInfoFlags::NONE;
-
-        match room.notification_mode().await {
-            Some(RoomNotificationMode::MentionsAndKeywordsOnly) => flags |= RoomInfoFlags::CALMED,
-            Some(RoomNotificationMode::Mute) => flags |= RoomInfoFlags::MUTED,
-            _ => (),
+        if refresh.contains(room.room_id()) {
+            summaries.push(load_room_summary(&room, notifications, first_sync).await);
         }
-
-        if let Ok(power_levels) = room.power_levels().await &&
-            !power_levels.user_can_send_message(
-                client.user_id().expect("logged in user should have id"),
-                MessageLikeEventType::RoomMessage,
-            )
-        {
-            flags |= RoomInfoFlags::READONLY;
-        }
-
-        pinned.push((room.room_id().to_owned(), room.pinned_event_ids().unwrap_or_default()));
-        networks.push((room.room_id().to_owned(), room_network(&room).await));
-        names_and_tags.push((room.clone(), name, tags, aliases, flags));
 
         if room.is_direct().await.unwrap_or_default() {
             dms.push(room);
@@ -992,8 +1058,16 @@ async fn refresh_rooms(client: &Client, store: &AsyncProgramStore, first_sync: b
     locked.application.sync_info.rooms = rooms;
     locked.application.sync_info.dms = dms;
 
-    for (room, mut name, tags, aliases, flags) in names_and_tags {
-        let room_id = room.room_id().to_owned();
+    for summary in summaries {
+        let RoomSummary {
+            room_id,
+            mut name,
+            tags,
+            aliases,
+            flags,
+            network,
+            pinned_events,
+        } = summary;
 
         let rooms = &locked.application.settings.tunables.rooms;
         let room_override = rooms
@@ -1004,7 +1078,13 @@ async fn refresh_rooms(client: &Client, store: &AsyncProgramStore, first_sync: b
             name.clone_from(name_override);
         }
 
-        locked.application.set_room_info(room_id, name, tags, aliases, flags);
+        locked
+            .application
+            .set_room_info(room_id.clone(), name, tags, aliases, flags);
+
+        let info = locked.application.get_room_info(room_id);
+        info.pinned_events = pinned_events;
+        info.network = network;
     }
 
     let ChatStore { rooms, settings, .. } = &mut locked.application;
@@ -1016,22 +1096,46 @@ async fn refresh_rooms(client: &Client, store: &AsyncProgramStore, first_sync: b
             info.name = Some(name.to_owned());
         }
     }
-
-    for (room_id, pinned_events) in pinned {
-        locked.application.get_room_info(room_id).pinned_events = pinned_events;
-    }
-
-    for (room_id, network) in networks {
-        locked.application.get_room_info(room_id).network = network;
-    }
 }
 
+/// Keep the room lists and room information up to date.
+///
+/// Loading a room takes several store queries, so after loading every room once, this only
+/// reloads the rooms that a sync response mentions. Everything gets reloaded when the push rules
+/// change, when we missed updates, or when something else asks for it.
 async fn refresh_rooms_forever(client: &Client, store: &AsyncProgramStore) {
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    // Subscribe before loading anything, so that no change can slip in between.
+    let mut updates = client.subscribe_to_all_room_updates();
+    let mut notifications = client.notification_settings().await;
+    let mut push_rules = notifications.subscribe_to_changes();
+
+    let notifier = store.lock().await.application.need_refresh.notifier();
+    let mut refresh = RoomRefresh::All;
 
     loop {
-        refresh_rooms(client, store, false).await;
-        interval.tick().await;
+        refresh.merge(store.lock().await.application.need_refresh.take());
+
+        if refresh == RoomRefresh::All {
+            // Start over from the stored push rules, in case we missed a change to them.
+            notifications = client.notification_settings().await;
+            push_rules = notifications.subscribe_to_changes();
+        }
+
+        refresh_rooms(client, store, &notifications, refresh, false).await;
+
+        refresh = tokio::select! {
+            update = updates.recv() => {
+                match update {
+                    Ok(update) => {
+                        RoomRefresh::Rooms(update.iter_all_room_ids().cloned().collect())
+                    },
+                    Err(RecvError::Lagged(_)) => RoomRefresh::All,
+                    Err(RecvError::Closed) => return,
+                }
+            },
+            _ = push_rules.recv() => RoomRefresh::All,
+            _ = notifier.notified() => RoomRefresh::default(),
+        };
     }
 }
 
@@ -1346,7 +1450,11 @@ pub async fn do_first_sync(client: &Client, store: &AsyncProgramStore) -> Result
     client.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
 
     // Populate sync_info with our initial set of rooms/dms/spaces.
-    refresh_rooms(client, store, true).await;
+    let notifications = client.notification_settings().await;
+    refresh_rooms(client, store, &notifications, RoomRefresh::All, true).await;
+
+    // That skipped the names that aren't cached yet, so load everything properly in the background.
+    store.lock().await.application.need_refresh.refresh_all();
 
     tokio::spawn(load_initial_messages(client.clone(), store.clone()));
 

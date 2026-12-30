@@ -695,6 +695,12 @@ impl Application {
                 None
             },
 
+            IambAction::RefreshRooms => {
+                store.application.need_refresh.refresh_all();
+
+                Some(InfoMessage::from("Refreshing rooms"))
+            },
+
             IambAction::ToggleScrollbackFocus => {
                 self.screen.current_window_mut()?.focus_toggle();
 
