@@ -92,7 +92,6 @@ use matrix_sdk::{
     reqwest,
 };
 use matrix_sdk_base::RoomStateFilter;
-use matrix_sdk_base::store::StateStore as _;
 use modalkit::editing::completion::CompletionMap;
 use ratatui_image::picker::Picker;
 use tokio::sync::Semaphore;
