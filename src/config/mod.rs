@@ -65,12 +65,13 @@ const DEFAULT_MEMBERS_SORT: [SortColumn<SortFieldUser>; 4] = [
     SortColumn(SortFieldUser::UserId, SortOrder::Ascending),
 ];
 
-const DEFAULT_ROOM_SORT: [SortColumn<SortFieldRoom>; 10] = [
+const DEFAULT_ROOM_SORT: [SortColumn<SortFieldRoom>; 11] = [
     SortColumn(SortFieldRoom::Favorite, SortOrder::Ascending),
     SortColumn(SortFieldRoom::Invite, SortOrder::Ascending),
     SortColumn(SortFieldRoom::LowPriority, SortOrder::Ascending),
     SortColumn(SortFieldRoom::Mentions, SortOrder::Ascending),
     SortColumn(SortFieldRoom::Notifications, SortOrder::Ascending),
+    SortColumn(SortFieldRoom::MarkedUnread, SortOrder::Ascending),
     SortColumn(SortFieldRoom::Joined, SortOrder::Ascending),
     SortColumn(SortFieldRoom::Space, SortOrder::Ascending),
     SortColumn(SortFieldRoom::Direct, SortOrder::Ascending),
@@ -1000,6 +1001,19 @@ pub struct Notifications {
     pub show_message: bool,
     #[serde(default)]
     pub sound_hint: Option<String>,
+
+    #[serde(default)]
+    pub reactions: bool,
+    #[serde(default)]
+    pub reactions_other_users: bool,
+    #[serde(default)]
+    pub reactions_calmed_rooms: bool,
+    #[serde(default = "default_reaction_context")]
+    pub reaction_context: usize,
+}
+
+fn default_reaction_context() -> usize {
+    50
 }
 
 #[derive(Clone)]
@@ -1163,6 +1177,7 @@ pub struct TunableValues {
     /// Display columns reserved for the time gutter, computed from
     /// `time_format` once when the settings are loaded.
     pub time_gutter_width: usize,
+    pub reply_on_insert: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1233,6 +1248,7 @@ pub struct Tunables {
     /// An empty string hides the time.
     #[serde(default, deserialize_with = "deserialize_strftime")]
     pub time_format: Option<String>,
+    pub reply_on_insert: Option<bool>,
 }
 
 impl Tunables {
@@ -1298,6 +1314,7 @@ impl Tunables {
             send_on_enter: self.send_on_enter.or(other.send_on_enter),
             date_format: self.date_format.or(other.date_format),
             time_format: self.time_format.or(other.time_format),
+            reply_on_insert: self.reply_on_insert.or(other.reply_on_insert),
         }
     }
 
@@ -1361,6 +1378,7 @@ impl Tunables {
             date_format: self.date_format.unwrap_or_else(|| DEFAULT_DATE_FORMAT.to_owned()),
             time_format,
             time_gutter_width,
+            reply_on_insert: self.reply_on_insert.unwrap_or_default(),
         }
     }
 }
@@ -1966,10 +1984,10 @@ impl ApplicationSettings {
         self.theme.users.style(user_id.as_str(), color)
     }
 
-    pub fn get_user_span_maybe<'a>(
+    pub fn get_user_span<'a>(
         &self,
         user_id: &'a UserId,
-        info: Option<&'a RoomInfo>,
+        display_name: Option<Cow<'a, str>>,
     ) -> Span<'a> {
         let (color, name) = self.get_user_overrides(user_id);
 
@@ -1979,19 +1997,11 @@ impl ApplicationSettings {
             (None, UserDisplayStyle::Username) => Cow::Borrowed(user_id.as_str()),
             (None, UserDisplayStyle::LocalPart) => Cow::Borrowed(user_id.localpart()),
             (None, UserDisplayStyle::DisplayName) => {
-                if let Some(name) = info.and_then(|info| info.display_names.get(user_id)) {
-                    name
-                } else {
-                    Cow::Borrowed(user_id.as_str())
-                }
+                display_name.unwrap_or(Cow::Borrowed(user_id.as_str()))
             },
         };
 
         Span::styled(name, style)
-    }
-
-    pub fn get_user_span<'a>(&self, user_id: &'a UserId, info: &'a RoomInfo) -> Span<'a> {
-        self.get_user_span_maybe(user_id, Some(info))
     }
 }
 
@@ -2010,7 +2020,7 @@ mod tests {
         // fix `StyleTreeNode::print` for `StyleTreeNode::UserId` if this breaks
         let info = mock_room();
         let settings = mock_settings();
-        let span = settings.get_user_span(&TEST_USER1, &info);
+        let span = settings.get_user_span(&TEST_USER1, info.display_names.get(&TEST_USER1));
 
         assert!(matches!(span.content, Cow::Borrowed(_)));
     }
@@ -2288,7 +2298,7 @@ time_format = "%"
     #[test]
     fn test_parse_default_rooms_sort() {
         let sort: Vec<SortColumn<SortFieldRoom>> =
-            serde_json::from_str(r#"["favorite","invite","lowpriority","mentions","notifications","joined","space","dm","recent","name"]"#)
+            serde_json::from_str(r#"["favorite","invite","lowpriority","mentions","notifications","marked_unread","joined","space","dm","recent","name"]"#)
                 .unwrap();
         assert_eq!(sort.as_slice(), &DEFAULT_ROOM_SORT[..]);
     }

@@ -303,6 +303,8 @@ A message must be sent to the room before marking it read.
 .El
 .It Sy read_receipt_display
 Defines whether or not read confirmations are displayed.
+.It Sy reply_on_insert
+If enabled entering insert mode while a message is selected will reply to that message (unless you are already writing another message).
 .It Sy request_timeout
 Defines the maximum time per request in seconds.
 .It Sy room_labels
@@ -595,6 +597,20 @@ The notification rules are stored server side, loaded once at startup, and are c
 In other words, you can simply change the rules with another client.
 .It Sy sound_hint
 Controls the notification sound name that is passed as a hint to the notification daemon.
+.It Sy reactions
+Whether reactions can trigger notifications.
+Defaults to
+.Dq Sy false .
+.It Sy reaction_context
+How many characters of the reacted to message to show.
+.It Sy reactions_other_users
+Whether to show notifications for reactions to messages that other users have sent.
+By default (false) only reactions to your messages will trigger notifications.
+.It Sy reactions_calmed_rooms
+Whether to notify about reactions in calmed rooms (Room with notify mode
+.Dq mentions
+). Defaults to
+.Dq Sy false .
 .El
 .Ss Example 1: Enable notifications with default options
 .Bd -literal -offset indent
@@ -655,7 +671,7 @@ How to sort the
 .Sy :rooms
 window.
 Defaults to
-.Sy ["favorite",\ "invite",\ "lowpriority",\ "mentions",\ "notifications",\ "joined",\ "space",\ "dm",\ "recent",\ "name"] .
+.Sy ["favorite",\ "invite",\ "lowpriority",\ "mentions",\ "notifications",\ "marked_unread",\ "joined",\ "space",\ "dm",\ "recent",\ "name"] .
 .It Sy chats
 How to sort the
 .Sy :chats
@@ -716,6 +732,8 @@ room label), and put them before rooms that aren't bridged.
 Each network gets its own section in the list.
 .It Sy notifications
 Put rooms with unread notifications before other rooms.
+.It Sy marked_unread
+Put rooms that were manually marked as unread before other rooms.
 .It Sy recent
 Sort rooms by most recent message timestamp.
 .It Sy server

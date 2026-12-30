@@ -16,6 +16,7 @@ use matrix_sdk::config::{RequestConfig, SyncSettings};
 use matrix_sdk::deserialized_responses::RawSyncOrStrippedState;
 use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::event_cache::DecryptionRetryRequest;
 use matrix_sdk::event_handler::Ctx;
 use matrix_sdk::notification_settings::RoomNotificationMode;
 use matrix_sdk::room::RoomMember;
@@ -34,7 +35,6 @@ use matrix_sdk::ruma::api::client::room::create_room::v3::{
 };
 use matrix_sdk::ruma::api::client::space::get_hierarchy::v1::Request as SpaceHierarchyRequest;
 use matrix_sdk::ruma::assign;
-use matrix_sdk::ruma::events::MessageLikeEvent;
 use matrix_sdk::ruma::events::key::verification::ready::{
     OriginalSyncKeyVerificationReadyEvent,
     ToDeviceKeyVerificationReadyEvent,
@@ -70,6 +70,7 @@ use matrix_sdk::ruma::events::{
     SyncMessageLikeEvent,
     SyncStateEvent,
 };
+use matrix_sdk::ruma::events::{MessageLikeEvent, MessageLikeEventType};
 use matrix_sdk::ruma::presence::PresenceState;
 use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::serde::Raw;
@@ -379,11 +380,12 @@ async fn pinned_load_one(
     Some(msg)
 }
 
-async fn get_receipts_for_timeline_events(
+pub async fn get_receipts_for_timeline_events(
     room: &MatrixRoom,
     events: Vec<TimelineEvent>,
 ) -> Vec<MessageAndReceipts> {
     let mut msgs = vec![];
+    let mut redecryption_requests = BTreeSet::new();
 
     for ev in events.into_iter() {
         let event_id = ev.event_id().map(ToOwned::to_owned);
@@ -403,9 +405,13 @@ async fn get_receipts_for_timeline_events(
                 }
             },
             TimelineEventKind::UnableToDecrypt { event, utd_info, .. } => {
+                if let Some(session_id) = &utd_info.session_id {
+                    redecryption_requests.insert(session_id.to_string());
+                }
+
                 let event = match event.deserialize() {
                     Ok(event) => {
-                        tracing::debug!(
+                        tracing::trace!(
                             ?utd_info,
                             room_id = room.room_id().as_str(),
                             ?event_id,
@@ -460,6 +466,22 @@ async fn get_receipts_for_timeline_events(
         msgs.push((msg, thread, receipts));
     }
 
+    if !redecryption_requests.is_empty() {
+        tracing::debug!(
+            room_id = room.room_id().as_str(),
+            "Requesting redecryption of {} events",
+            redecryption_requests.len()
+        );
+        room.client()
+            .event_cache()
+            .expect("event cache disabled")
+            .request_decryption(DecryptionRetryRequest {
+                room_id: room.room_id().to_owned(),
+                utd_session_ids: redecryption_requests,
+                refresh_info_session_ids: Default::default(),
+            });
+    }
+
     msgs
 }
 
@@ -467,7 +489,13 @@ async fn load_older_one(room: &MatrixRoom) -> MessageFetchResult {
     // Update cached encryption state. This is a noop if the state is already cached.
     let _ = room.request_encryption_state().await;
 
-    let (cache, _drop_handle) = room.event_cache().await.map_err(IambError::from)?;
+    let (cache, _drop_handle) = room
+        .client()
+        .event_cache()
+        .expect("event cache disabled")
+        .room(room.room_id())
+        .await
+        .map_err(IambError::from)?;
 
     let outcome = cache
         .pagination()
@@ -521,13 +549,13 @@ fn insert_msgs_and_receipts(
                 info.insert_encrypted(msg);
             },
             AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(msg)) => {
-                info.insert_with_preview(msg, settings, previews);
+                info.insert_message(msg, settings, previews);
             },
             AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::Reaction(ev)) => {
                 info.insert_reaction_with_preview(ev, settings, previews);
             },
             AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::Sticker(ev)) => {
-                info.insert_sticker_with_preview(ev, settings, previews);
+                info.insert_sticker(ev, settings, previews);
             },
             AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomRedaction(..)) => {
                 // ignoring redaction events because we get them bundled with the redacted event
@@ -762,7 +790,12 @@ async fn load_initial_messages(client: Client, store: AsyncProgramStore) {
 
     // load initial cache
     for room in rooms.iter().filter(|room| !room.is_space()) {
-        let cache = match room.event_cache().await {
+        let cache = match client
+            .event_cache()
+            .expect("event cache disabled")
+            .room(room.room_id())
+            .await
+        {
             Ok((c, _)) => c,
             Err(e) => {
                 // we got the room id from the client and have subscribed to the event cache,
@@ -890,6 +923,15 @@ async fn refresh_rooms(client: &Client, store: &AsyncProgramStore, first_sync: b
             Some(RoomNotificationMode::MentionsAndKeywordsOnly) => flags |= RoomInfoFlags::CALMED,
             Some(RoomNotificationMode::Mute) => flags |= RoomInfoFlags::MUTED,
             _ => (),
+        }
+
+        if let Ok(power_levels) = room.power_levels().await &&
+            !power_levels.user_can_send_message(
+                client.user_id().expect("logged in user should have id"),
+                MessageLikeEventType::RoomMessage,
+            )
+        {
+            flags |= RoomInfoFlags::READONLY;
         }
 
         pinned.push((room.room_id().to_owned(), room.pinned_event_ids().unwrap_or_default()));
@@ -1486,8 +1528,6 @@ pub async fn create_client(settings: &ApplicationSettings) -> Client {
 
     let client = res.expect("Failed to instantiate client");
 
-    client.event_cache().subscribe().expect("Failed to start event cache");
-
     client
         .media()
         .set_media_retention_policy(settings.tunables.cache_policy)
@@ -1902,7 +1942,7 @@ impl ClientWorker {
                     let info = rooms.get_or_default(room_id.to_owned());
 
                     let full_ev = ev.into_full_event(room_id.to_owned());
-                    info.insert_with_preview(full_ev, settings, previews);
+                    info.insert_message(full_ev, settings, previews);
 
                     update_event_receipts(info, &room, event_id).await;
                 }
@@ -1954,7 +1994,7 @@ impl ClientWorker {
                     let info = rooms.get_or_default(room_id.to_owned());
 
                     let full_ev = ev.into_full_event(room_id.to_owned());
-                    info.insert_sticker_with_preview(full_ev, settings, previews);
+                    info.insert_sticker(full_ev, settings, previews);
 
                     update_event_receipts(info, &room, event_id).await;
                 }
